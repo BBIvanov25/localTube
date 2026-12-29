@@ -89,13 +89,13 @@
   });
   search.addEventListener("input", render);
   sort.addEventListener("change", render);
-  document.getElementById("close").addEventListener("click", () => {
+  document.getElementById("close").addEventListener("click", () => player.close());
+  player.addEventListener("close", () => {
     clearTimeout(retryTimer);
     retryGeneration++;
     video.pause();
     video.removeAttribute("src");
     video.load();
-    player.close();
   });
   video.addEventListener("error", () => {
     clearTimeout(retryTimer);

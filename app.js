@@ -404,40 +404,40 @@
 
   function startLanPreparationPolling() {
     clearInterval(lanPreparationTimer);
-    lanPreparationTimer = window.setInterval(async () => {
+    const timer = window.setInterval(async () => {
       if (!lanSharingStarted || !tauriInvoke) return;
       try {
         const requests = await tauriInvoke("get_lan_prepare_requests");
+        if (lanPreparationTimer !== timer) return;
         for (const request of requests) {
-          const requestId = `${request.key}:${request.start}:${request.end}`;
-          if (!lanPreparingKeys.has(requestId)) prepareLanVideo(request, requestId);
+          const requestId = `${timer}:${request.key}:${request.start}:${request.end}`;
+          if (!lanPreparingKeys.has(requestId)) prepareLanVideo(request, requestId, timer);
         }
       } catch (error) {
         console.warn("Could not check LAN video preparation requests.", error);
       }
     }, 500);
+    lanPreparationTimer = timer;
   }
 
-  async function prepareLanVideo(request, requestId = `${request.key}:${request.start}:${request.end}`) {
+  async function prepareLanVideo(request, requestId, timer) {
     const video = videos.find(item => item.key === request.key);
     if (!video || !(video.file instanceof Blob)) return;
     lanPreparingKeys.add(requestId);
     try {
-      updateLanSharingControls(`Streaming "${video.title}" segment ${request.start}-${request.end}…`);
       const bytes = new Uint8Array(await video.file.slice(request.start, request.end + 1).arrayBuffer());
-      const extension = video.file.name.includes(".") ? video.file.name.slice(video.file.name.lastIndexOf(".")) : ".video";
-      const fileName = `${request.key.replace(/[^a-z0-9_-]/gi, "").slice(0, 40)}${extension}`;
+      if (lanPreparationTimer !== timer) return;
       await tauriInvoke("stage_lan_share_file", {
         key: request.key,
-        fileName,
         offset: request.start,
         totalSize: video.file.size,
         data: Array.from(bytes)
       });
-      updateLanSharingControls("LAN sharing is active.");
     } catch (error) {
       console.warn("Could not prepare the requested LAN video.", error);
-      updateLanSharingControls(typeof error === "string" ? error : error.message || "A requested LAN video could not be prepared.");
+      if (lanPreparationTimer === timer) {
+        updateLanSharingControls(typeof error === "string" ? error : error.message || "A requested LAN video could not be prepared.");
+      }
     } finally {
       lanPreparingKeys.delete(requestId);
     }

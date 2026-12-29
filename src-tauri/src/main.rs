@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -40,15 +40,17 @@ struct VideoFile {
     path: PathBuf,
     size: u64,
     modified: u64,
+    needs_staging: bool,
     available: Vec<(u64, u64)>,
 }
 
+type PendingRanges = Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>;
+
 struct ShareState {
     stop: Option<Arc<Mutex<bool>>>,
-    address: Option<String>,
     files: Option<Arc<Mutex<HashMap<String, VideoFile>>>>,
     staging_root: Option<PathBuf>,
-    pending_files: Option<Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>>,
+    pending_files: Option<PendingRanges>,
 }
 
 #[derive(Serialize)]
@@ -66,7 +68,6 @@ fn main() {
     tauri::Builder::default()
         .manage(Mutex::new(ShareState {
             stop: None,
-            address: None,
             files: None,
             staging_root: None,
             pending_files: None,
@@ -99,7 +100,10 @@ fn start_lan_share(
         .map_err(|_| "The loaded library file paths are invalid.".to_string())?;
     let files = build_loaded_library(&library, &file_paths)?;
 
-    stop_server(&state, false)?;
+    let addresses = lan_ipv4s();
+    if addresses.is_empty() {
+        return Err("No active LAN IPv4 address was found. Connect the host to the same Wi-Fi or wired network as the other device and try again.".into());
+    }
     let server = Server::http((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(|error| format!("Could not start LAN sharing: {error}"))?;
     let port = server
@@ -107,6 +111,10 @@ fn start_lan_share(
         .to_ip()
         .map(|address| address.port())
         .unwrap_or(0);
+    let mut current = state
+        .lock()
+        .map_err(|_| "LAN sharing state is unavailable.".to_string())?;
+    stop_server(&mut current);
     let token = Uuid::new_v4().simple().to_string();
     let stop = Arc::new(Mutex::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -126,20 +134,12 @@ fn start_lan_share(
         );
     });
 
-    let addresses = lan_ipv4s();
-    if addresses.is_empty() {
-        return Err("No active LAN IPv4 address was found. Connect the host to the same Wi-Fi or wired network as the other device and try again.".into());
-    }
     let urls: Vec<String> = addresses
         .iter()
         .map(|address| format!("http://{address}:{port}/"))
         .collect();
     let address = urls[0].clone();
-    let mut current = state
-        .lock()
-        .map_err(|_| "LAN sharing state is unavailable.".to_string())?;
     current.stop = Some(stop);
-    current.address = Some(address.clone());
     current.files = Some(shared_files);
     current.pending_files = Some(pending_files);
     Ok(ShareInfo { url: address, urls })
@@ -202,6 +202,7 @@ fn register_lan_file(
         .ok_or_else(|| "The requested video is no longer in the library.".to_string())?;
     file.path = path;
     file.size = details.len();
+    file.needs_staging = false;
     file.modified = details
         .modified()
         .ok()
@@ -214,46 +215,18 @@ fn register_lan_file(
 #[tauri::command]
 fn stage_lan_share_file(
     key: String,
-    file_name: String,
     offset: u64,
     total_size: u64,
     data: Vec<u8>,
     state: State<'_, Mutex<ShareState>>,
 ) -> Result<String, String> {
-    let safe_name = Path::new(&file_name)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "The loaded video has an invalid filename.".to_string())?;
+    let end = offset
+        .checked_add(data.len() as u64)
+        .filter(|end| *end > offset && *end <= total_size)
+        .ok_or_else(|| "The requested video segment is invalid.".to_string())?;
     let mut current = state
         .lock()
         .map_err(|_| "LAN sharing state is unavailable.".to_string())?;
-    let root = if let Some(root) = current.staging_root.clone() {
-        root
-    } else {
-        let root = std::env::temp_dir().join(format!("localtube-lan-{}", Uuid::new_v4().simple()));
-        fs::create_dir_all(&root)
-            .map_err(|error| format!("Could not prepare LAN sharing storage: {error}"))?;
-        current.staging_root = Some(root.clone());
-        root
-    };
-    let path = root.join(safe_name);
-    let mut file = if !path.exists() {
-        File::create(&path).map_err(|error| format!("Could not prepare a shared video: {error}"))?
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .map_err(|error| format!("Could not continue preparing a shared video: {error}"))?
-    };
-    if file.metadata().map(|details| details.len()).unwrap_or(0) != total_size {
-        file.set_len(total_size)
-            .map_err(|error| format!("Could not reserve the shared video: {error}"))?;
-    }
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| file.write_all(&data))
-        .and_then(|_| file.flush())
-        .map_err(|error| format!("Could not copy a loaded video for LAN sharing: {error}"))?;
     let files = current
         .files
         .clone()
@@ -264,13 +237,36 @@ fn stage_lan_share_file(
     let shared = files
         .get_mut(&key)
         .ok_or_else(|| "The requested video is no longer in the library.".to_string())?;
-    shared.path = path.clone();
-    shared.size = total_size;
-    add_available_range(
-        &mut shared.available,
-        offset,
-        offset + data.len() as u64 - 1,
-    );
+    if !shared.needs_staging || shared.size != total_size {
+        return Err("The requested video segment no longer matches the shared library.".into());
+    }
+    let root = if let Some(root) = current.staging_root.clone() {
+        root
+    } else {
+        let root = std::env::temp_dir().join(format!("localtube-lan-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&root)
+            .map_err(|error| format!("Could not prepare LAN sharing storage: {error}"))?;
+        current.staging_root = Some(root.clone());
+        root
+    };
+    let (path, mut file) = if shared.path.as_os_str().is_empty() {
+        let path = root.join(Uuid::new_v4().simple().to_string());
+        let file = File::create_new(&path)
+            .map_err(|error| format!("Could not prepare a shared video: {error}"))?;
+        shared.path = path.clone();
+        (path, file)
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shared.path)
+            .map_err(|error| format!("Could not continue preparing a shared video: {error}"))?;
+        (shared.path.clone(), file)
+    };
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.write_all(&data))
+        .and_then(|_| file.flush())
+        .map_err(|error| format!("Could not copy a loaded video for LAN sharing: {error}"))?;
+    add_available_range(&mut shared.available, offset, end - 1);
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -294,10 +290,7 @@ fn update_lan_share_metadata(
         .lock()
         .map_err(|_| "LAN sharing state is unavailable.".to_string())?;
     for metadata in library {
-        if let Some(file) = files
-            .values_mut()
-            .find(|file| file.metadata.key == metadata.key || file.metadata.path == metadata.path)
-        {
+        if let Some(file) = files.get_mut(&metadata.key) {
             file.metadata = metadata;
         }
     }
@@ -306,29 +299,30 @@ fn update_lan_share_metadata(
 
 #[tauri::command]
 fn stop_lan_share(state: State<'_, Mutex<ShareState>>) -> Result<(), String> {
-    stop_server(&state, true)
-}
-
-fn stop_server(state: &State<'_, Mutex<ShareState>>, clear_staging: bool) -> Result<(), String> {
     let mut current = state
         .lock()
         .map_err(|_| "LAN sharing state is unavailable.".to_string())?;
+    stop_server(&mut current);
+    Ok(())
+}
+
+fn stop_server(current: &mut ShareState) {
     if let Some(stop) = current.stop.take() {
         if let Ok(mut value) = stop.lock() {
             *value = true;
         }
     }
-    current.address = None;
-    current.files = None;
-    current.pending_files = None;
-    if clear_staging {
-        if let Some(root) = current.staging_root.take() {
-            if let Err(error) = fs::remove_dir_all(&root) {
-                eprintln!("Could not remove temporary LAN sharing files: {error}");
-            }
+    if let Some(files) = current.files.take() {
+        if let Ok(mut files) = files.lock() {
+            files.clear();
         }
     }
-    Ok(())
+    current.pending_files = None;
+    if let Some(root) = current.staging_root.take() {
+        if let Err(error) = fs::remove_dir_all(&root) {
+            eprintln!("Could not remove temporary LAN sharing files: {error}");
+        }
+    }
 }
 
 fn lan_ipv4s() -> Vec<Ipv4Addr> {
@@ -352,30 +346,14 @@ fn build_loaded_library(
     library: &[SharedVideo],
     file_paths: &HashMap<String, String>,
 ) -> Result<HashMap<String, VideoFile>, String> {
-    let paths = library
-        .iter()
-        .filter_map(|item| {
-            file_paths
-                .get(&item.key)
-                .or_else(|| file_paths.get(&item.path))
-                .map(|path| (item.path.clone(), PathBuf::from(path)))
-        })
-        .collect();
-    build_loaded_library_from_paths(library, &paths)
-}
-
-fn build_loaded_library_from_paths(
-    library: &[SharedVideo],
-    paths: &HashMap<String, PathBuf>,
-) -> Result<HashMap<String, VideoFile>, String> {
     let mut result = HashMap::new();
     for metadata in library {
-        let path = paths
-            .get(&metadata.path)
-            .or_else(|| paths.get(&metadata.key))
-            .cloned()
+        let path = file_paths
+            .get(&metadata.key)
+            .or_else(|| file_paths.get(&metadata.path))
+            .map(PathBuf::from)
             .unwrap_or_default();
-        let details = fs::metadata(&path).ok();
+        let details = fs::metadata(&path).ok().filter(|details| details.is_file());
         let modified = details
             .as_ref()
             .and_then(|details| {
@@ -390,17 +368,17 @@ fn build_loaded_library_from_paths(
             metadata.key.clone(),
             VideoFile {
                 metadata: metadata.clone(),
-                path: path.clone(),
+                path: if details.is_some() {
+                    path
+                } else {
+                    PathBuf::new()
+                },
                 size: details
                     .as_ref()
-                    .map(|details| details.len())
-                    .unwrap_or(metadata.size),
+                    .map_or(metadata.size, |details| details.len()),
                 modified,
-                available: if let Some(details) = &details {
-                    vec![(0, details.len().saturating_sub(1))]
-                } else {
-                    Vec::new()
-                },
+                needs_staging: details.is_none(),
+                available: Vec::new(),
             },
         );
     }
@@ -413,7 +391,7 @@ fn build_loaded_library_from_paths(
 fn serve_requests(
     server: Server,
     files: Arc<Mutex<HashMap<String, VideoFile>>>,
-    pending_files: Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>,
+    pending_files: PendingRanges,
     password: String,
     token: String,
     stop: Arc<Mutex<bool>>,
@@ -447,7 +425,7 @@ fn serve_requests(
 fn handle_request(
     mut request: Request,
     files: &Arc<Mutex<HashMap<String, VideoFile>>>,
-    pending_files: &Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>,
+    pending_files: &PendingRanges,
     password: &str,
     token: &str,
 ) {
@@ -546,13 +524,13 @@ fn authorized(url: &str, request: &Request, token: &str) -> bool {
 }
 
 fn path_from_url(value: &str) -> Option<String> {
-    Some(decode_path(value.split('?').next()?).ok()?)
+    decode_path(value.split('?').next()?).ok()
 }
 
 fn stream_file(
     request: Request,
     files: &Arc<Mutex<HashMap<String, VideoFile>>>,
-    pending_files: &Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>,
+    pending_files: &PendingRanges,
     key: &str,
 ) {
     let Some(file) = files.lock().ok().and_then(|files| files.get(key).cloned()) else {
@@ -565,245 +543,133 @@ fn stream_file(
         .map(|header| header.value.as_str());
     let range = range_header.and_then(|value| parse_range(value, file.size));
     if range_header.is_some() && range.is_none() {
-        return respond_text(request, 416, "Invalid byte range.", "text/plain");
-    }
-    // A surprising number of TV media stacks do not send Range on their first
-    // request.  Returning the first prepared fragment as 206 makes those
-    // clients treat it as the complete movie and immediately report EOF.
-    // Keep that request open as an ordinary 200 response and fill it as the
-    // reader advances through the staged file.
-    if range.is_none() {
-        queue_pending_range(
-            pending_files,
-            &file.metadata.key,
-            0,
-            file.size.min(PREPARE_CHUNK_SIZE).saturating_sub(1),
-        );
-        return stream_staged_file(request, file, Arc::clone(files), Arc::clone(pending_files));
-    }
-    let (start, requested_end) = range.unwrap();
-    let mut end = requested_end;
-    if let Some((missing_start, missing_end)) = missing_range(&file, start, requested_end) {
-        if missing_start == start {
-            queue_pending_range(
-                pending_files,
-                &file.metadata.key,
-                missing_start,
-                missing_end,
+        let response = Response::from_string("Invalid byte range.")
+            .with_status_code(416)
+            .with_header(
+                Header::from_bytes("Content-Range", format!("bytes */{}", file.size)).unwrap(),
             );
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut prepared = None;
-            while Instant::now() < deadline {
-                if let Some(updated) = files.lock().ok().and_then(|files| files.get(key).cloned()) {
-                    if missing_range(&updated, missing_start, missing_end).is_none() {
-                        prepared = Some(updated);
-                        break;
-                    }
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            let Some(updated) = prepared else {
-                return respond_retry(request, "The host did not prepare the requested segment.");
-            };
-            let file = updated;
-            end = missing_end.min(start.saturating_add(PREPARE_CHUNK_SIZE - 1));
-            return stream_prepared_file(request, file, start, end, range.is_some());
-        }
-        end = (missing_start - 1).min(start.saturating_add(PREPARE_CHUNK_SIZE - 1));
-    }
-    stream_prepared_file(request, file, start, end, range.is_some());
-}
-
-/// Add a preparation request without discarding a concurrent seek for the
-/// same video.  Mobile browsers regularly issue overlapping metadata, seek,
-/// and playback ranges at once.
-fn queue_pending_range(
-    pending_files: &Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>,
-    key: &str,
-    start: u64,
-    end: u64,
-) {
-    if start > end {
-        return;
-    }
-    if let Ok(mut pending) = pending_files.lock() {
-        let ranges = pending.entry(key.to_string()).or_default();
-        add_available_range(ranges, start, end);
-    }
-}
-
-struct StagedFileReader {
-    key: String,
-    position: u64,
-    end: u64,
-    files: Arc<Mutex<HashMap<String, VideoFile>>>,
-    pending_files: Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>,
-}
-
-impl Read for StagedFileReader {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if output.is_empty() || self.position > self.end {
-            return Ok(0);
-        }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let Some(file) = self
-                .files
-                .lock()
-                .ok()
-                .and_then(|files| files.get(&self.key).cloned())
-            else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Video not found",
-                ));
-            };
-            let available_end = file
-                .available
-                .iter()
-                .find(|(start, end)| *start <= self.position && *end >= self.position)
-                .map(|(_, end)| *end);
-            let Some(available_end) = available_end else {
-                let requested_end = self
-                    .end
-                    .min(self.position.saturating_add(PREPARE_CHUNK_SIZE - 1));
-                queue_pending_range(&self.pending_files, &self.key, self.position, requested_end);
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Video segment was not prepared",
-                    ));
-                }
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            let count =
-                ((available_end.min(self.end) - self.position + 1) as usize).min(output.len());
-            let mut source = File::open(&file.path)?;
-            source.seek(SeekFrom::Start(self.position))?;
-            source.read_exact(&mut output[..count])?;
-            self.position += count as u64;
-            return Ok(count);
-        }
-    }
-}
-
-fn stream_staged_file(
-    request: Request,
-    file: VideoFile,
-    files: Arc<Mutex<HashMap<String, VideoFile>>>,
-    pending_files: Arc<Mutex<HashMap<String, Vec<(u64, u64)>>>>,
-) {
-    if request.method() == &Method::Head {
-        let response = Response::empty(StatusCode(200))
-            .with_header(Header::from_bytes("Content-Type", mime_type(&file.path)).unwrap())
-            .with_header(Header::from_bytes("Accept-Ranges", "bytes").unwrap())
-            .with_header(Header::from_bytes("Content-Length", file.size.to_string()).unwrap());
         let _ = request.respond(response);
         return;
     }
-    let reader = StagedFileReader {
-        key: file.metadata.key,
-        position: 0,
-        end: file.size.saturating_sub(1),
-        files,
-        pending_files,
-    };
-    let response = Response::new(
-        StatusCode(200),
-        vec![
-            Header::from_bytes("Content-Type", mime_type(&file.path)).unwrap(),
-            Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
-        ],
-        reader,
-        usize::try_from(file.size).ok(),
-        None,
-    )
-    .with_chunked_threshold(usize::MAX);
-    let _ = request.respond(response);
-}
 
-fn stream_prepared_file(request: Request, file: VideoFile, start: u64, end: u64, has_range: bool) {
-    let Ok(mut source) = File::open(&file.path) else {
-        return respond_text(request, 404, "Video is no longer available.", "text/plain");
-    };
-    let partial = has_range || end + 1 < file.size;
-    if request.method() == &Method::Head {
-        let response = Response::empty(if partial {
-            StatusCode(206)
-        } else {
-            StatusCode(200)
-        })
-        .with_header(Header::from_bytes("Content-Type", mime_type(&file.path)).unwrap())
-        .with_header(Header::from_bytes("Accept-Ranges", "bytes").unwrap())
-        .with_header(Header::from_bytes("Content-Length", (end - start + 1).to_string()).unwrap());
-        return if partial {
-            request
-                .respond(
-                    response.with_header(
-                        Header::from_bytes(
-                            "Content-Range",
-                            format!("bytes {start}-{end}/{}", file.size),
-                        )
-                        .unwrap(),
-                    ),
-                )
-                .ok();
-        } else {
-            request.respond(response).ok();
-        };
-    }
-
-    if start > end || source.seek(SeekFrom::Start(start)).is_err() {
-        return respond_text(request, 416, "Invalid byte range.", "text/plain");
-    }
-    let mut bytes = vec![0; (end - start + 1) as usize];
-    if source.read_exact(&mut bytes).is_err() {
-        return respond_text(request, 404, "Video could not be read.", "text/plain");
-    }
-    let content_type = mime_type(&file.path);
-    let mut response = Response::from_data(bytes)
-        .with_status_code(if !partial { 200 } else { 206 })
-        .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
-        .with_header(Header::from_bytes("Accept-Ranges", "bytes").unwrap());
-    if partial {
-        response.add_header(
+    let (start, end) = range.map_or((0, file.size), |(start, end)| (start, end + 1));
+    let length = end - start;
+    let mut headers = vec![
+        Header::from_bytes("Content-Type", mime_type(Path::new(&file.metadata.path))).unwrap(),
+        Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+    ];
+    let status = if let Some((start, end)) = range {
+        headers.push(
             Header::from_bytes(
                 "Content-Range",
                 format!("bytes {start}-{end}/{}", file.size),
             )
             .unwrap(),
         );
-    }
-    response
-        .add_header(Header::from_bytes("Content-Length", (end - start + 1).to_string()).unwrap());
+        StatusCode(206)
+    } else {
+        StatusCode(200)
+    };
+
+    let reader: Box<dyn Read> = if request.method() == &Method::Head || length == 0 {
+        Box::new(io::empty())
+    } else if file.needs_staging {
+        let reader = StagedFileReader {
+            key: key.to_string(),
+            position: start,
+            end,
+            size: file.size,
+            files: Arc::clone(files),
+            pending_files: Arc::clone(pending_files),
+        };
+        match reader.wait_for_bytes() {
+            Ok(_) => Box::new(reader),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return respond_retry(request, "The host did not prepare the requested segment.");
+            }
+            Err(_) => {
+                return respond_text(request, 404, "Video is no longer available.", "text/plain")
+            }
+        }
+    } else {
+        let source = File::open(&file.path).and_then(|mut source| {
+            source.seek(SeekFrom::Start(start))?;
+            Ok(source)
+        });
+        let Ok(source) = source else {
+            return respond_text(request, 404, "Video is no longer available.", "text/plain");
+        };
+        Box::new(source.take(length))
+    };
+    let response = Response::new(status, headers, reader, usize::try_from(length).ok(), None)
+        .with_chunked_threshold(usize::MAX);
     let _ = request.respond(response);
 }
 
 const PREPARE_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 
-fn missing_range(file: &VideoFile, start: u64, end: u64) -> Option<(u64, u64)> {
-    if start > end || file.size == 0 {
-        return Some((start, end));
-    }
-    let mut cursor = start;
-    while cursor <= end {
-        if let Some((_, available_end)) =
-            file.available
-                .iter()
-                .find(|(available_start, available_end)| {
-                    *available_start <= cursor && *available_end >= cursor
-                })
-        {
-            cursor = available_end.saturating_add(1);
-        } else {
-            return Some((
-                cursor,
-                end.min(cursor.saturating_add(PREPARE_CHUNK_SIZE - 1)),
-            ));
+struct StagedFileReader {
+    key: String,
+    position: u64,
+    end: u64,
+    size: u64,
+    files: Arc<Mutex<HashMap<String, VideoFile>>>,
+    pending_files: PendingRanges,
+}
+
+impl StagedFileReader {
+    fn wait_for_bytes(&self) -> io::Result<(PathBuf, u64)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let available = {
+                let files = self
+                    .files
+                    .lock()
+                    .map_err(|_| io::Error::other("LAN sharing state is unavailable"))?;
+                let file = files.get(&self.key).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "Video is no longer shared")
+                })?;
+                file.available
+                    .iter()
+                    .find(|(start, end)| *start <= self.position && self.position <= *end)
+                    .map(|(_, end)| (file.path.clone(), *end + 1))
+            };
+            if let Some(available) = available {
+                return Ok(available);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Video segment was not prepared",
+                ));
+            }
+            // Align requests so overlapping seeks reuse the same bounded staging chunks.
+            let start = self.position / PREPARE_CHUNK_SIZE * PREPARE_CHUNK_SIZE;
+            let end = start.saturating_add(PREPARE_CHUNK_SIZE).min(self.size) - 1;
+            if let Ok(mut pending) = self.pending_files.lock() {
+                let ranges = pending.entry(self.key.clone()).or_default();
+                if !ranges.contains(&(start, end)) {
+                    ranges.push((start, end));
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
-    None
+}
+
+impl Read for StagedFileReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() || self.position >= self.end {
+            return Ok(0);
+        }
+        let (path, available_end) = self.wait_for_bytes()?;
+        let count = (available_end.min(self.end) - self.position).min(output.len() as u64) as usize;
+        let mut source = File::open(path)?;
+        source.seek(SeekFrom::Start(self.position))?;
+        source.read_exact(&mut output[..count])?;
+        self.position += count as u64;
+        Ok(count)
+    }
 }
 
 fn add_available_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
@@ -833,7 +699,7 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     let (start, end) = value.split_once('-')?;
     if start.is_empty() {
         let suffix = end.parse::<u64>().ok()?.min(size);
-        return Some((size - suffix, size - 1));
+        return (suffix > 0).then_some((size - suffix, size - 1));
     }
     let start = start.parse::<u64>().ok()?;
     if start >= size {
@@ -902,7 +768,7 @@ fn decode_path(path: &str) -> Result<String, ()> {
             index += 1;
         }
     }
-    Ok(String::from_utf8(output).map_err(|_| ())?)
+    String::from_utf8(output).map_err(|_| ())
 }
 
 fn decode_base64(value: &str) -> Result<Vec<u8>, ()> {
@@ -941,8 +807,8 @@ fn mime_type(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_available_range, missing_range, parse_range, VideoFile};
-    use std::path::PathBuf;
+    use super::*;
+    use std::net::TcpStream;
 
     #[test]
     fn parses_open_ended_and_suffix_ranges() {
@@ -954,6 +820,7 @@ mod tests {
     #[test]
     fn rejects_ranges_outside_the_file() {
         assert_eq!(parse_range("bytes=1000-", 1_000), None);
+        assert_eq!(parse_range("bytes=-0", 1_000), None);
         assert_eq!(parse_range("bytes=200-100", 1_000), None);
         assert_eq!(parse_range("items=0-10", 1_000), None);
     }
@@ -966,25 +833,78 @@ mod tests {
     }
 
     #[test]
-    fn finds_only_the_first_missing_segment() {
-        let file = VideoFile {
-            metadata: super::SharedVideo {
-                key: "key".into(),
-                path: "video.mp4".into(),
-                title: "Video".into(),
-                duration: 0.0,
-                width: 0,
-                height: 0,
-                thumbnail: String::new(),
-                size: 1_000,
-                modified: 0,
-            },
-            path: PathBuf::from("video.mp4"),
-            size: 1_000,
-            modified: 0,
-            available: vec![(0, 99), (300, 399)],
-        };
-        assert_eq!(missing_range(&file, 0, 399), Some((100, 399)));
-        assert_eq!(missing_range(&file, 300, 399), None);
+    fn streams_a_range_across_staged_chunks() -> io::Result<()> {
+        let chunk = PREPARE_CHUNK_SIZE as usize;
+        let mut bytes = vec![b'a'; chunk];
+        bytes.extend_from_slice(b"tail");
+        let path = std::env::temp_dir().join(format!("localtube-test-{}", Uuid::new_v4()));
+        fs::write(&path, &bytes)?;
+
+        let result = check_staged_range(&path, chunk);
+        fs::remove_file(path)?;
+        let (headers, body) = result?;
+        assert_eq!(headers.split_whitespace().nth(1), Some("206"));
+        assert!(headers.contains(&format!(
+            "content-range: bytes 0-{}/{}\r\n",
+            chunk + 3,
+            chunk + 4
+        )));
+        assert!(headers.contains(&format!("content-length: {}\r\n", bytes.len())));
+        assert_eq!(body.len(), bytes.len());
+        assert!(
+            body == bytes,
+            "response body differs from the original file"
+        );
+        Ok(())
+    }
+
+    fn check_staged_range(path: &Path, chunk: usize) -> io::Result<(String, Vec<u8>)> {
+        let library = serde_json::from_str::<Vec<SharedVideo>>(&format!(
+            r#"[{{"key":"video","path":"video.webm","title":"Video","size":{}}}]"#,
+            chunk + 4,
+        ))
+        .unwrap();
+        let mut files = build_loaded_library(&library, &HashMap::new()).unwrap();
+        let video = files.get_mut("video").unwrap();
+        video.path = path.to_path_buf();
+        video.available.push((0, chunk as u64 - 1));
+        let files = Arc::new(Mutex::new(files));
+        let pending = PendingRanges::default();
+        let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
+        let address = server.server_addr().to_ip().unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                if let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+                    stream_file(request, &files, &pending, "video");
+                }
+            });
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if let Some(ranges) = pending.lock().unwrap().remove("video") {
+                        assert_eq!(ranges, vec![(chunk as u64, chunk as u64 + 3)]);
+                        let mut files = files.lock().unwrap();
+                        let video = files.get_mut("video").unwrap();
+                        add_available_range(&mut video.available, ranges[0].0, ranges[0].1);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let mut socket = TcpStream::connect(address)?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            socket.write_all(b"GET / HTTP/1.0\r\nRange: bytes=0-\r\n\r\n")?;
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response)?;
+            let header_end = response
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let body = response.split_off(header_end);
+            let headers = String::from_utf8(response).unwrap().to_ascii_lowercase();
+            Ok((headers, body))
+        })
     }
 }
